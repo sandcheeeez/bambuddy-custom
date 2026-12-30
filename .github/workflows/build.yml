@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ['card-camera.patch', 'Dockerfile', '.github/workflows/build.yml']
+    paths: ['*.patch', 'Dockerfile', '.github/workflows/build.yml']
 
 permissions:
   contents: read
@@ -48,7 +48,7 @@ jobs:
             echo "build=false" >> "$GITHUB_OUTPUT"; exit 0
           fi
           digest=${ref##*:}
-          key="$version-${digest:0:12}-$(cat card-camera.patch Dockerfile | sha256sum | cut -c1-12)"
+          key="$version-${digest:0:12}-$(cat *.patch Dockerfile | sha256sum | cut -c1-12)"
           build=true
           if docker buildx imagetools inspect "$IMAGE:$key" >/dev/null 2>&1; then build=false; fi
           { echo "tag=$tag"; echo "ref=$ref"; echo "version=$version"; echo "key=$key"; echo "build=$build"; } | tee -a "$GITHUB_OUTPUT"
@@ -66,15 +66,36 @@ jobs:
         with:
           node-version: 22
 
-      - name: Patch, test and build the interface
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: steps.up.outputs.build == 'true'
+        with:
+          python-version: '3.13'
+
+      - name: Apply the patches
         if: steps.up.outputs.build == 'true'
         run: |
           set -euo pipefail
-          git -C src apply --verbose ../card-camera.patch
+          for patch in card-camera live-activity-ring; do
+            git -C src apply --verbose --index "../$patch.patch"
+          done
+
+      - name: Test the server changes
+        if: steps.up.outputs.build == 'true'
+        run: |
+          set -euo pipefail
+          cd src
+          python -m pip install -q -r requirements.txt -r requirements-dev.txt
+          python -m pytest -q backend/tests/unit/services/test_notify*.py
+
+      - name: Test and build the interface
+        if: steps.up.outputs.build == 'true'
+        run: |
+          set -euo pipefail
           cd src/frontend
           npm ci --no-audit --no-fund
           npm run typecheck
-          npx vitest run PrintersPageCardCamera CameraTile
+          npx vitest run PrintersPageCardCamera CameraTile AddNotificationModal
+          npm run check:i18n
           npm run build
           test -s ../static/index.html
           grep -rlq printerCardCamera ../static/assets
@@ -90,6 +111,11 @@ jobs:
           set -euo pipefail
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           mkdir image && mv src/static image/static  # not src: its .dockerignore drops static/
+          # Only the server files the patches change; the rest stays the official image's.
+          git -C src diff --cached --name-only --diff-filter=AM -- backend/app | while read -r file; do
+            install -D -m 644 "src/$file" "image/$file"
+          done
+          find image/backend -type f
           docker buildx build --platform linux/arm64 --provenance=false --push \
             --build-arg "UPSTREAM=$REF" \
             --label "org.opencontainers.image.version=$VERSION" \

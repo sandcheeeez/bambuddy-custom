@@ -1,0 +1,545 @@
+diff --git a/backend/app/services/notify_client.py b/backend/app/services/notify_client.py
+index 064797c..5c77b90 100644
+--- a/backend/app/services/notify_client.py
++++ b/backend/app/services/notify_client.py
+@@ -87,8 +87,8 @@ def notify_credentials(config: dict) -> tuple[str, str]:
+     button = config.get("live_activity_button_url")
+     if button and len(button) > 512:
+         raise NotifyError("Notify! dashboard URL must be at most 512 characters")
+-    if config.get("live_activity_style") not in (None, "", "bar", "segments", "none"):
+-        raise NotifyError("Notify! progress style must be bar, segments, or none")
++    if config.get("live_activity_style") not in (None, "", "bar", "segments", "ring", "none"):
++        raise NotifyError("Notify! progress style must be bar, segments, ring, or none")
+     tint = config.get("live_activity_tint")
+     if tint and (not isinstance(tint, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", tint)):
+         raise NotifyError("Notify! tint must be a color in #RRGGBB format")
+diff --git a/backend/app/services/notify_live_activities.py b/backend/app/services/notify_live_activities.py
+index 0f4cbaf..d3f2bd4 100644
+--- a/backend/app/services/notify_live_activities.py
++++ b/backend/app/services/notify_live_activities.py
+@@ -10,6 +10,7 @@ import asyncio
+ import hashlib
+ import json
+ import logging
++import re
+ from dataclasses import dataclass, replace
+ from datetime import datetime, timedelta, timezone
+ from uuid import uuid4
+@@ -21,6 +22,7 @@ from backend.app.core.database import async_session
+ from backend.app.models.notification import NotificationProvider
+ from backend.app.models.notification_live_activity import NotificationLiveActivity
+ from backend.app.models.printer import Printer
++from backend.app.models.settings import Settings
+ from backend.app.services.notify_client import NotifyClient, NotifyError, _https_url
+ from backend.app.services.notify_worker import NotifyWorkerLifecycle
+ 
+@@ -31,6 +33,11 @@ _STOPPED = {"ended", "suppressed"}
+ _ROLLOVER = {"expired", "overdue", "abandoned"}
+ _INTERVAL = 60
+ _STARTUP_GRACE = timedelta(minutes=2)
++# The ring hides the status word, so its tint and second line carry the state.
++_RING_AMBER = "#FF9F0A"
++_RING_RED = "#FF453A"
++_RING_KEEP_SECONDS = 900
++_RING_KEPT = {"COMPLETED", "FINISH", "FAILED"}
+ 
+ 
+ def _now() -> datetime:
+@@ -50,6 +57,18 @@ def _config(provider) -> dict:
+     return json.loads(provider.config) if isinstance(provider.config, str) else provider.config or {}
+ 
+ 
++def _finish_time(seconds: int, use_24h: bool) -> str:
++    """Local wall-clock end of the print, with the weekday unless it is today."""
++    now = datetime.now()
++    end = now + timedelta(seconds=seconds)
++    clock = end.strftime("%H:%M") if use_24h else end.strftime("%I:%M %p").lstrip("0")
++    return clock if end.date() == now.date() else f"{end.strftime('%a')} {clock}"
++
++
++def _is_ring(content: dict) -> bool:
++    return (content.get("layout") or {}).get("type") == "ring"
++
++
+ def _credential_key(config: dict) -> str:
+     return hashlib.sha256(f"{config.get('device_id', '')}:{config.get('token', '')}".encode()).hexdigest()
+ 
+@@ -204,6 +223,9 @@ class PrintSnapshot:
+             if value is not None:
+                 metrics.append({"label": label, "value": value[:16], "unit": unit})
+         content["metrics"] = None if self.fault else metrics or None
++        content.update(layout=None, picture=None)  # Clears a ring after switching style mid-print.
++        if style == "ring":
++            content.update(self._ring(content, filename, phase, config))
+         button = _https_url(config.get("live_activity_button_url"))
+         content["button"] = (
+             {"title": "Open Bambuddy", "url": button, "open": True} if button and len(button) <= 512 else None
+@@ -222,6 +244,42 @@ class PrintSnapshot:
+             content["metrics"].pop()
+         return content
+ 
++    def _ring(self, content: dict, filename: str, phase: str, config: dict) -> dict:
++        """Print name, one line of detail, and the percentage in a ring.
++
++        Notify! shows a single second line and no status, countdown or metrics
++        beside a ring, so anything worth knowing has to fit in that line.
++        """
++        title = re.sub(r"(\.gcode)?\.3mf$|\.gcode$", "", filename, flags=re.IGNORECASE).strip()
++        layer = f"Layer {self.layer}/{self.layers}" if self.layers else ""
++        tint = content["tint"]
++        if self.connected and self.fault and self.state in _RUNNING:
++            body = self.fault
++            tint = _RING_AMBER if phase == "Filament runout" else _RING_RED
++        elif phase == "Printing":
++            # A chosen print stage (such as "Auto bed leveling") replaces the layer.
++            lead = content["status"] if content["status"] != "Printing" else layer
++            done = ""
++            if self.remaining_seconds:
++                done = f"Done about {_finish_time(self.remaining_seconds, config.get('time_format') == '24h')}"
++            body = " · ".join(part for part in (lead, done) if part) or phase
++            if len(body) > 36:  # What fits on an iPhone before it is cut off.
++                body = body.replace("Done about", "Done")
++        else:
++            body = phase if phase == "Preparing" else " · ".join(part for part in (phase, layer) if part)
++            tint = {"Paused": _RING_AMBER, "Printer offline": _RING_AMBER, "Failed": _RING_RED}.get(phase, tint)
++        picture = _https_url(config.get("icon_url"))
++        return {
++            "title": title[:80] or content["title"],
++            "body": body[:170],
++            "tint": tint,
++            "endsIn": None,
++            "trailing": None,
++            "metrics": None,
++            "layout": {"type": "ring"},
++            "picture": {"url": picture} if picture and len(picture) <= 256 and picture.isascii() else None,
++        }
++
+ 
+ class NotifyLiveActivityService(NotifyWorkerLifecycle):
+     ownership_model = NotificationLiveActivity
+@@ -382,10 +440,11 @@ class NotifyLiveActivityService(NotifyWorkerLifecycle):
+                 rows = (await db.scalars(select(NotificationLiveActivity))).all()
+                 self._working_rows = rows
+                 names = dict((await db.execute(select(Printer.id, Printer.name))).all()) if any_enabled else {}
++                time_format = await db.scalar(select(Settings.value).where(Settings.key == "time_format"))
+             finished, self._finished = self._finished, []
+             snapshots = self._snapshots.copy()
+             for provider in providers:
+-                config = _config(provider)
++                config = {**_config(provider), "time_format": time_format}
+                 owned = [r for r in rows if r.provider_id == provider.id]
+                 enabled = bool(
+                     provider.enabled
+@@ -461,6 +520,8 @@ class NotifyLiveActivityService(NotifyWorkerLifecycle):
+                             content.update(status="Printer offline", endsIn=None, trailing=None)
+                         if snapshot is None:
+                             content["metrics"] = None  # Saved ETA/temperature chips are stale after a restart.
++                            if _is_ring(content):
++                                content.update(body="Printer offline", tint=_RING_AMBER)
+                         await self._sync(
+                             row,
+                             config,
+@@ -694,6 +755,13 @@ class NotifyLiveActivityService(NotifyWorkerLifecycle):
+         )
+         if status in {"COMPLETED", "FINISH"}:
+             content["progress"] = 100
++        final = content
++        if _is_ring(content):
++            content.update(body=content["status"], tint=config.get("live_activity_tint") or "#00AE42")
++            if status == "FAILED":
++                content["tint"] = _RING_RED
++            # The saved copy stays free of keepFor, which only an end accepts.
++            final = {**content, "keepFor": _RING_KEEP_SECONDS} if status in _RING_KEPT else content
+         # Persist the terminal decision before I/O. A failed end must still
+         # finish this exact job after restart or after the next job begins.
+         if row.state != "ending":
+@@ -705,7 +773,7 @@ class NotifyLiveActivityService(NotifyWorkerLifecycle):
+             return
+         if row.activity_id:
+             try:
+-                await (await self._api()).end_activity(row.activity_id, config.get("token", ""), content)
++                await (await self._api()).end_activity(row.activity_id, config.get("token", ""), final)
+             except NotifyError as error:
+                 if error.status_code not in (403, 404, 410):
+                     await self._failure(row, error)
+diff --git a/backend/tests/unit/services/test_notify_live_activity_ring.py b/backend/tests/unit/services/test_notify_live_activity_ring.py
+new file mode 100644
+index 0000000..51021f6
+--- /dev/null
++++ b/backend/tests/unit/services/test_notify_live_activity_ring.py
+@@ -0,0 +1,118 @@
++"""The ring style: what each print state shows, and what an end sends."""
++
++import json
++import re
++from datetime import datetime, timedelta
++from types import SimpleNamespace
++
++import pytest
++
++from backend.app.models.notification import NotificationProvider
++from backend.app.models.settings import Settings
++from backend.app.services import notify_live_activities as module
++from backend.app.services.notify_client import notify_credentials
++from backend.app.services.notify_live_activities import NotifyLiveActivityService, PrintSnapshot
++from backend.tests.unit.services.test_notify_live_activities import rows, setup, state  # noqa: F401
++
++ICON = "https://example.com/x2d.png"
++RING = {"live_activity_style": "ring", "icon_url": ICON, "live_activity_metrics": ["progress", "eta"]}
++
++
++class Noon(datetime):
++    @classmethod
++    def now(cls, tz=None):
++        return cls(2026, 12, 30, 11, 39, tzinfo=tz)
++
++
++@pytest.fixture
++def noon(monkeypatch):
++    monkeypatch.setattr(module, "datetime", Noon)
++
++
++def ring(config=None, **values):
++    return PrintSnapshot.from_state(state(**values)).content("X2D", {**RING, **(config or {})})
++
++
++def test_printing(noon):
++    content = ring(subtask_name="Cable dock.gcode.3mf", layer_num=79, total_layers=140, remaining_time=56, progress=63)
++    assert content["title"] == "Cable dock"
++    assert content["body"] == "Layer 79/140 · Done about 12:35 PM"
++    assert content["progress"] == 63 and content["layout"] == {"type": "ring"} and content["picture"] == {"url": ICON}
++    assert content["tint"] == "#00AE42"
++    assert all(content[key] is None for key in ("endsIn", "trailing", "metrics", "steps", "step"))
++
++
++def test_clock_format_and_next_day(noon):
++    assert ring({"time_format": "24h"}, remaining_time=120)["body"].endswith("Done about 13:39")
++    long = ring(remaining_time=1500, layer_num=1000, total_layers=1400)["body"]
++    assert long == "Layer 1000/1400 · Done Thu 12:39 PM"
++
++
++def test_states(noon):
++    paused = ring(state="PAUSE")
++    assert (paused["body"], paused["tint"]) == ("Paused · Layer 42/100", module._RING_AMBER)
++    assert ring(state="PREPARE")["body"] == "Preparing"
++    offline = ring(connected=False)
++    assert offline["body"].startswith("Printer offline") and offline["tint"] == module._RING_AMBER
++    error = SimpleNamespace(
++        severity=1, description="Nozzle temperature malfunction", actions=None, full_code="1", code="1"
++    )
++    fault = ring(hms_errors=[error])
++    assert (fault["body"], fault["tint"]) == ("Nozzle temperature malfunction", module._RING_RED)
++    error.description = "AMS filament ran out"
++    assert ring(hms_errors=[error])["tint"] == module._RING_AMBER
++
++
++def test_privacy_and_unusable_picture(noon):
++    content = ring({"live_activity_privacy": True, "icon_url": "https://example.com/" + "a" * 300})
++    assert content["title"] == "Print in progress" and content["picture"] is None
++
++
++def test_other_styles_clear_the_ring():
++    content = PrintSnapshot.from_state(state()).content("X2D", {"icon_url": ICON})
++    assert content["layout"] is None and content["picture"] is None and content["title"] == "X2D"
++
++
++def test_style_is_accepted():
++    notify_credentials({"device_id": "ABC12345", "token": "x", "live_activity_style": "ring"})
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    ("status", "body", "kept"),
++    [("completed", "Complete", True), ("failed", "Failed", True), ("aborted", "Stopped", False)],
++)
++async def test_lifecycle(setup, status, body, kept):  # noqa: F811
++    service, api, factory, clock = setup
++    async with factory() as db:
++        provider = await db.get(NotificationProvider, 1)
++        provider.config = json.dumps({**json.loads(provider.config), **RING})
++        db.add(Settings(key="time_format", value="24h"))
++        await db.commit()
++    service.observe(1, state())
++    await service.tick()
++    started = api.start_activity.await_args.args[2]
++    assert started["layout"] == {"type": "ring"} and re.search(r"about (\w+ )?\d\d:\d\d$", started["body"])
++    service.print_finished(1, {"subtask_id": "job1", "status": status})
++    await service.tick()
++    ended = api.end_activity.await_args.args[2]
++    assert ended["body"] == body and ("keepFor" in ended) is kept
++    assert (ended["progress"] == 100) is (status == "completed")
++    assert "keepFor" not in json.loads((await rows(factory))[0].content)
++
++
++@pytest.mark.asyncio
++async def test_offline_after_restart(setup):  # noqa: F811
++    service, api, factory, clock = setup
++    async with factory() as db:
++        provider = await db.get(NotificationProvider, 1)
++        provider.config = json.dumps({**json.loads(provider.config), **RING})
++        await db.commit()
++    service.observe(1, state())
++    await service.tick()
++    restarted = NotifyLiveActivityService(factory, api)
++    await restarted.tick()
++    clock[0] += timedelta(minutes=5)
++    await restarted.tick()
++    sent = api.update_activity.await_args.args[2]
++    assert sent["body"] == "Printer offline" and sent["tint"] == module._RING_AMBER
+diff --git a/frontend/src/__tests__/components/AddNotificationModal.test.tsx b/frontend/src/__tests__/components/AddNotificationModal.test.tsx
+index 18c07ac..9f00b02 100644
+--- a/frontend/src/__tests__/components/AddNotificationModal.test.tsx
++++ b/frontend/src/__tests__/components/AddNotificationModal.test.tsx
+@@ -1089,6 +1089,23 @@ describe('AddNotificationModal — Notify!', () => {
+     });
+   });
+ 
++  it('saves the ring progress style', async () => {
++    let captured: Record<string, unknown> | null = null;
++    server.use(http.patch('*/api/v1/notifications/1', async ({ request }) => {
++      captured = await request.json() as Record<string, unknown>;
++      return HttpResponse.json({ id: 1 });
++    }));
++    const onClose = vi.fn();
++    const user = userEvent.setup();
++    render(<AddNotificationModal provider={notifyProvider({ live_activities: true })} onClose={onClose} />);
++    await user.click(screen.getByText('Live Activity appearance'));
++    await user.selectOptions(screen.getByLabelText('Progress style'), 'Ring');
++    await user.click(screen.getByRole('button', { name: /^save$/i }));
++
++    await waitFor(() => expect(onClose).toHaveBeenCalled());
++    expect(captured).toMatchObject({ config: { live_activity_style: 'ring' } });
++  });
++
+   it('preserves existing customization while disabling Live Activities', async () => {
+     let captured: Record<string, unknown> | null = null;
+     server.use(http.patch('*/api/v1/notifications/1', async ({ request }) => {
+diff --git a/frontend/src/api/client.ts b/frontend/src/api/client.ts
+index d9bbcbc..96fb03a 100644
+--- a/frontend/src/api/client.ts
++++ b/frontend/src/api/client.ts
+@@ -4286,7 +4286,7 @@ export interface NotifyConfig {
+   lock_screen_widgets?: boolean;
+   live_activity_privacy?: boolean;
+   live_activity_stage?: boolean;
+-  live_activity_style?: 'bar' | 'segments' | 'none';
++  live_activity_style?: 'bar' | 'segments' | 'ring' | 'none';
+   live_activity_metrics?: ('progress' | 'eta' | 'layers' | 'nozzle' | 'bed' | 'chamber')[];
+   live_activity_button_url?: string;
+   live_activity_symbol?: string;
+diff --git a/frontend/src/components/AddNotificationModal.tsx b/frontend/src/components/AddNotificationModal.tsx
+index 9f181ac..ebaf70c 100644
+--- a/frontend/src/components/AddNotificationModal.tsx
++++ b/frontend/src/components/AddNotificationModal.tsx
+@@ -409,6 +409,7 @@ export function AddNotificationModal({ provider, onClose }: AddNotificationModal
+             options: [
+               { value: 'bar', label: t('notifications.notifyStyleBar') },
+               { value: 'segments', label: t('notifications.notifyStyleSegments') },
++              { value: 'ring', label: t('notifications.notifyStyleRing') },
+               { value: 'none', label: t('notifications.notifyStyleNone') },
+             ],
+           },
+diff --git a/frontend/src/i18n/locales/cs.ts b/frontend/src/i18n/locales/cs.ts
+index 703b272..ef60f73 100644
+--- a/frontend/src/i18n/locales/cs.ts
++++ b/frontend/src/i18n/locales/cs.ts
+@@ -8042,6 +8042,7 @@ export default {
+     notifyStyle: 'Styl průběhu',
+     notifyStyleBar: 'Ukazatel průběhu',
+     notifyStyleSegments: 'Segmenty',
++    notifyStyleRing: 'Kruh',
+     notifyStyleNone: 'Bez ukazatele průběhu',
+     notifyDashboardUrl: 'URL přehledu (volitelné)',
+     notifySymbol: 'Symbol (volitelné)',
+diff --git a/frontend/src/i18n/locales/de.ts b/frontend/src/i18n/locales/de.ts
+index 98cd996..c9ce9e9 100644
+--- a/frontend/src/i18n/locales/de.ts
++++ b/frontend/src/i18n/locales/de.ts
+@@ -7988,6 +7988,7 @@ export default {
+     notifyStyle: 'Fortschrittsdarstellung',
+     notifyStyleBar: 'Fortschrittsbalken',
+     notifyStyleSegments: 'Segmente',
++    notifyStyleRing: 'Fortschrittsring',
+     notifyStyleNone: 'Keine Fortschrittsanzeige',
+     notifyDashboardUrl: 'Dashboard-URL (optional)',
+     notifySymbol: 'Symbolname (optional)',
+diff --git a/frontend/src/i18n/locales/en.ts b/frontend/src/i18n/locales/en.ts
+index 4b01b38..48b26fb 100644
+--- a/frontend/src/i18n/locales/en.ts
++++ b/frontend/src/i18n/locales/en.ts
+@@ -8042,6 +8042,7 @@ export default {
+     notifyStyle: 'Progress style',
+     notifyStyleBar: 'Progress bar',
+     notifyStyleSegments: 'Segments',
++    notifyStyleRing: 'Ring',
+     notifyStyleNone: 'No progress indicator',
+     notifyDashboardUrl: 'Dashboard URL (optional)',
+     notifySymbol: 'Symbol (optional)',
+diff --git a/frontend/src/i18n/locales/es.ts b/frontend/src/i18n/locales/es.ts
+index e526ac2..5a63dd5 100644
+--- a/frontend/src/i18n/locales/es.ts
++++ b/frontend/src/i18n/locales/es.ts
+@@ -7996,6 +7996,7 @@ export default {
+     notifyStyle: 'Estilo de progreso',
+     notifyStyleBar: 'Barra de progreso',
+     notifyStyleSegments: 'Segmentos',
++    notifyStyleRing: 'Anillo',
+     notifyStyleNone: 'Sin indicador de progreso',
+     notifyDashboardUrl: 'URL del panel (opcional)',
+     notifySymbol: 'Símbolo (opcional)',
+diff --git a/frontend/src/i18n/locales/fr.ts b/frontend/src/i18n/locales/fr.ts
+index e5b5700..9885d4f 100644
+--- a/frontend/src/i18n/locales/fr.ts
++++ b/frontend/src/i18n/locales/fr.ts
+@@ -7976,6 +7976,7 @@ export default {
+     notifyStyle: 'Style de progression',
+     notifyStyleBar: 'Barre de progression',
+     notifyStyleSegments: 'Segments de progression',
++    notifyStyleRing: 'Anneau',
+     notifyStyleNone: 'Aucun indicateur de progression',
+     notifyDashboardUrl: 'URL du tableau de bord (facultatif)',
+     notifySymbol: 'Symbole (facultatif)',
+diff --git a/frontend/src/i18n/locales/it.ts b/frontend/src/i18n/locales/it.ts
+index 2f4d8f6..af43570 100644
+--- a/frontend/src/i18n/locales/it.ts
++++ b/frontend/src/i18n/locales/it.ts
+@@ -7975,6 +7975,7 @@ export default {
+     notifyStyle: 'Stile di avanzamento',
+     notifyStyleBar: 'Barra di avanzamento',
+     notifyStyleSegments: 'Segmenti',
++    notifyStyleRing: 'Anello',
+     notifyStyleNone: 'Nessun indicatore di avanzamento',
+     notifyDashboardUrl: 'URL della dashboard (facoltativo)',
+     notifySymbol: 'Simbolo (facoltativo)',
+diff --git a/frontend/src/i18n/locales/ja.ts b/frontend/src/i18n/locales/ja.ts
+index ada6fb0..60e67e9 100644
+--- a/frontend/src/i18n/locales/ja.ts
++++ b/frontend/src/i18n/locales/ja.ts
+@@ -7989,6 +7989,7 @@ export default {
+     notifyStyle: '進捗の表示形式',
+     notifyStyleBar: '進捗バー',
+     notifyStyleSegments: 'セグメント',
++    notifyStyleRing: 'リング',
+     notifyStyleNone: '進捗を表示しない',
+     notifyDashboardUrl: 'ダッシュボードのURL（任意）',
+     notifySymbol: 'シンボル（任意）',
+diff --git a/frontend/src/i18n/locales/ko.ts b/frontend/src/i18n/locales/ko.ts
+index 120d003..e9ea506 100644
+--- a/frontend/src/i18n/locales/ko.ts
++++ b/frontend/src/i18n/locales/ko.ts
+@@ -7714,6 +7714,7 @@ export default {
+     notifyStyle: '진행률 표시 방식',
+     notifyStyleBar: '진행률 막대',
+     notifyStyleSegments: '구간 표시',
++    notifyStyleRing: '링',
+     notifyStyleNone: '진행률 표시 안 함',
+     notifyDashboardUrl: '대시보드 URL (선택 사항)',
+     notifySymbol: '기호 (선택 사항)',
+diff --git a/frontend/src/i18n/locales/nl.ts b/frontend/src/i18n/locales/nl.ts
+index e838c26..fd9cad5 100644
+--- a/frontend/src/i18n/locales/nl.ts
++++ b/frontend/src/i18n/locales/nl.ts
+@@ -8039,6 +8039,7 @@ export default {
+     notifyStyle: 'Voortgangsstijl',
+     notifyStyleBar: 'Voortgangsbalk',
+     notifyStyleSegments: 'Segmenten',
++    notifyStyleRing: 'Voortgangsring',
+     notifyStyleNone: 'Geen voortgangsindicator',
+     notifyDashboardUrl: 'Dashboard-URL (optioneel)',
+     notifySymbol: 'Symbool (optioneel)',
+diff --git a/frontend/src/i18n/locales/pl.ts b/frontend/src/i18n/locales/pl.ts
+index 083a422..2cdcff7 100644
+--- a/frontend/src/i18n/locales/pl.ts
++++ b/frontend/src/i18n/locales/pl.ts
+@@ -8041,6 +8041,7 @@ export default {
+     notifyStyle: 'Styl postępu',
+     notifyStyleBar: 'Pasek postępu',
+     notifyStyleSegments: 'Segmenty',
++    notifyStyleRing: 'Pierścień',
+     notifyStyleNone: 'Bez wskaźnika postępu',
+     notifyDashboardUrl: 'URL pulpitu (opcjonalnie)',
+     notifySymbol: 'Symbol (opcjonalnie)',
+diff --git a/frontend/src/i18n/locales/pt-BR.ts b/frontend/src/i18n/locales/pt-BR.ts
+index 71d6ae0..3e1f5d4 100644
+--- a/frontend/src/i18n/locales/pt-BR.ts
++++ b/frontend/src/i18n/locales/pt-BR.ts
+@@ -7975,6 +7975,7 @@ export default {
+     notifyStyle: 'Estilo do progresso',
+     notifyStyleBar: 'Barra de progresso',
+     notifyStyleSegments: 'Segmentos',
++    notifyStyleRing: 'Anel',
+     notifyStyleNone: 'Sem indicador de progresso',
+     notifyDashboardUrl: 'URL do painel (opcional)',
+     notifySymbol: 'Símbolo (opcional)',
+diff --git a/frontend/src/i18n/locales/ru.ts b/frontend/src/i18n/locales/ru.ts
+index ca77bc8..be01a76 100644
+--- a/frontend/src/i18n/locales/ru.ts
++++ b/frontend/src/i18n/locales/ru.ts
+@@ -7701,6 +7701,7 @@ export default {
+     notifyStyle: 'Вид индикатора прогресса',
+     notifyStyleBar: 'Полоса прогресса',
+     notifyStyleSegments: 'Сегменты',
++    notifyStyleRing: 'Кольцо',
+     notifyStyleNone: 'Без индикатора прогресса',
+     notifyDashboardUrl: 'URL панели управления (необязательно)',
+     notifySymbol: 'Символ (необязательно)',
+diff --git a/frontend/src/i18n/locales/sv.ts b/frontend/src/i18n/locales/sv.ts
+index e4315dd..8aff3a8 100644
+--- a/frontend/src/i18n/locales/sv.ts
++++ b/frontend/src/i18n/locales/sv.ts
+@@ -8070,6 +8070,7 @@ errors: {
+     notifyStyle: 'Förloppsstil',
+     notifyStyleBar: 'Förloppsindikator',
+     notifyStyleSegments: 'Segment',
++    notifyStyleRing: 'Förloppsring',
+     notifyStyleNone: 'Ingen förloppsindikator',
+     notifyDashboardUrl: 'URL till kontrollpanelen (valfritt)',
+     notifySymbol: 'Symbol (valfritt)',
+diff --git a/frontend/src/i18n/locales/tr.ts b/frontend/src/i18n/locales/tr.ts
+index c27f727..4f0b9b1 100644
+--- a/frontend/src/i18n/locales/tr.ts
++++ b/frontend/src/i18n/locales/tr.ts
+@@ -7950,6 +7950,7 @@ export default {
+     notifyStyle: 'İlerleme stili',
+     notifyStyleBar: 'İlerleme çubuğu',
+     notifyStyleSegments: 'Bölümler',
++    notifyStyleRing: 'Halka',
+     notifyStyleNone: 'İlerleme göstergesi yok',
+     notifyDashboardUrl: 'Pano URL’si (isteğe bağlı)',
+     notifySymbol: 'Sembol (isteğe bağlı)',
+diff --git a/frontend/src/i18n/locales/uk.ts b/frontend/src/i18n/locales/uk.ts
+index f3cfc5a..6990901 100644
+--- a/frontend/src/i18n/locales/uk.ts
++++ b/frontend/src/i18n/locales/uk.ts
+@@ -8029,6 +8029,7 @@ export default {
+     notifyStyle: 'Вигляд індикатора прогресу',
+     notifyStyleBar: 'Смуга прогресу',
+     notifyStyleSegments: 'Сегменти',
++    notifyStyleRing: 'Кільце',
+     notifyStyleNone: 'Без індикатора прогресу',
+     notifyDashboardUrl: 'URL панелі керування (необов’язково)',
+     notifySymbol: 'Символ (необов’язково)',
+diff --git a/frontend/src/i18n/locales/zh-CN.ts b/frontend/src/i18n/locales/zh-CN.ts
+index 1e2c687..d7b2e13 100644
+--- a/frontend/src/i18n/locales/zh-CN.ts
++++ b/frontend/src/i18n/locales/zh-CN.ts
+@@ -7974,6 +7974,7 @@ export default {
+     notifyStyle: '进度样式',
+     notifyStyleBar: '进度条',
+     notifyStyleSegments: '分段',
++    notifyStyleRing: '圆环',
+     notifyStyleNone: '不显示进度',
+     notifyDashboardUrl: '仪表板 URL（可选）',
+     notifySymbol: '符号（可选）',
+diff --git a/frontend/src/i18n/locales/zh-TW.ts b/frontend/src/i18n/locales/zh-TW.ts
+index 6391ea4..fe7346c 100644
+--- a/frontend/src/i18n/locales/zh-TW.ts
++++ b/frontend/src/i18n/locales/zh-TW.ts
+@@ -7974,6 +7974,7 @@ export default {
+     notifyStyle: '進度樣式',
+     notifyStyleBar: '進度列',
+     notifyStyleSegments: '分段',
++    notifyStyleRing: '圓環',
+     notifyStyleNone: '不顯示進度',
+     notifyDashboardUrl: '儀表板 URL（選填）',
+     notifySymbol: '符號（選填）',
