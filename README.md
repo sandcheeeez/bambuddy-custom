@@ -9,7 +9,7 @@ Bambuddy.
 | `card-camera.patch` | A button on the Printers page that shows the live camera inside M/L/XL printer cards. Proposed upstream in [#2519](https://github.com/maziggy/bambuddy/issues/2519). |
 | `live-activity-ring.patch` | A **Ring** progress style for Notify! Live Activities: print name, layer and finish time, and the percentage in a ring. It turns amber or red when the print needs attention. The picture is the provider's icon URL. |
 
-- The workflow checks for a new stable release every 6 hours. It applies the
+- The workflow checks for a new stable release once a day. It applies the
   patches in that order, runs their tests, and puts the result on top of the
   official image (arm64 only): `ghcr.io/sandcheeeez/bambuddy-custom:latest`.
 - If a patch stops applying or a test fails, the run fails and `latest` stays as
